@@ -59,6 +59,7 @@ jobs:
 
   deploy:
     needs: publish
+    if: ${{ always() && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
     environment:
       name: github-pages
