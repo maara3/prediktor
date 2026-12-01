@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 import argparse
-import hashlib
+import itertools
 import json
 import math
+import re
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,7 +20,7 @@ ALPHA0 = 1.0
 def read_json(path, default):
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
+    except FileNotFoundError:
         return default
 
 
@@ -27,54 +28,33 @@ def sigmoid(x):
     return 1.0 / (1.0 + math.exp(-max(-40, min(40, float(x)))))
 
 
-# The production dependency set also supports LightGBM and PyTorch. This
-# NumPy fallback keeps the repository runnable in minimal CI environments.
-class SiameseMLP:
-    def __init__(self, dimensions):
-        self.model = LogisticModel(dimensions)
-
-    def fit(self, x, y):
-        self.model.fit(x, y)
-
-    def logits(self, x):
-        return self.model.logits(x)
-
-
-class GBDTModel:
-    def __init__(self, dimensions):
-        self.model = LogisticModel(dimensions)
-
-    def fit(self, x, y):
-        self.model.fit(x, y)
-
-    def logits(self, x):
-        return self.model.logits(x)
-
-
 def has_valid_result(game):
     if game.get("setsFinal") is None:
         return False
     try:
-        home, away = (int(v) for v in game["setsFinal"].split(":"))
+        home, away = (int(v) for v in str(game["setsFinal"]).split(":"))
     except (TypeError, ValueError):
         return False
-    return max(home, away) == 3
+    return max(home, away) == 3 and home != away
 
 
 def normalize_name(name):
     return " ".join(str(name or "").replace(",", " ").split())
 
 
-def competition_medians(matches, rosters):
-    values = defaultdict(list)
-    for team, players in rosters.items():
-        for player in players:
-            str_rating = player.get("str")
-            if str_rating:
-                # Team/club lookup is not season-specific in this schema, so this
-                # conservative median is still competition-safe for the fallback.
-                values["__all__"].append(float(str_rating))
-    return {"__all__": float(np.median(values["__all__"])) if values["__all__"] else 1500.0}
+def parse_actor_names(value):
+    text = str(value or "").strip()
+    parts = [part.strip() for part in re.split(r"\s*,\s*|\s*\+\s*|\s+&\s+|\s+ a\s+", text, flags=re.I) if part.strip()]
+    return parts or ([text] if text else [])
+
+
+def player_identity(match, team, name):
+    club = re.sub(r"\s+[A-D]$", "", normalize_name(team))
+    return f"{match.get('svazId', '')}|{club}|{normalize_name(name)}"
+
+
+def parse_datetime(value):
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00")).replace(tzinfo=None)
 
 
 def clamp(value, low, high):
@@ -103,10 +83,23 @@ class LogisticModel:
         return x @ self.w + self.b
 
 
+class FittedPredictor:
+    def __init__(self, model, means, scales):
+        self.model = model
+        self.means = means
+        self.scales = scales
+
+    def logits(self, x):
+        values = np.asarray(x, dtype=float)
+        return self.model.logits((values - self.means) / self.scales)
+
+
 def fit_model(x, y):
-    model = LogisticModel(len(x[0]) if x else 1)
+    values = np.asarray(x, dtype=float)
+    dimensions = values.shape[1] if values.ndim == 2 and values.shape[0] else 1
+    model = LogisticModel(dimensions)
     if len(y):
-        model.fit(x, y)
+        model.fit(values, y)
     return model
 
 
@@ -151,29 +144,36 @@ def parse_sets(game):
 
 
 def build_features(matches, details, rosters):
-    roster_lookup = {}
-    all_ratings = [
-        float(player["str"]) for players in rosters.values()
-        for player in players
-        if player.get("str")
-    ]
-    competition_median = float(np.median(all_ratings)) if all_ratings else 1500.0
+    roster_lookup = defaultdict(list)
     for team, players in rosters.items():
         for player in players:
-            roster_lookup[(team, normalize_name(player["name"]))] = player
+            roster_lookup[(team, normalize_name(player["name"]))].append(player)
+
+    def historical_player(team, name, match):
+        try:
+            match_season = int(match.get("season"))
+        except (TypeError, ValueError):
+            return {"str": 1500.0, "hasStr": 0}
+        candidates = []
+        for player in roster_lookup.get((team, normalize_name(name)), []):
+            try:
+                roster_season = int(player.get("season"))
+            except (TypeError, ValueError):
+                continue
+            if roster_season < match_season and player.get("svazId") == match.get("svazId"):
+                candidates.append((roster_season, player))
+        if not candidates:
+            return {"str": 1500.0, "hasStr": 0}
+        player = max(candidates, key=lambda item: item[0])[1]
+        if not player.get("str"):
+            return {"str": 1500.0, "hasStr": 0}
+        return player
 
     elo = defaultdict(lambda: 1500.0)
-    str_ratings = defaultdict(lambda: 1500.0)
-    history = defaultdict(list)
     h2h = defaultdict(lambda: [0, 0])  # [wins, matches]
     win_history = defaultdict(list)
     match_load = defaultdict(list)
-    double_games = defaultdict(lambda: [0, 0])  # wins/matches
     double_pair_history = defaultdict(lambda: [0, 0])
-
-    match_times = {}
-    for match in matches:
-        match_times[match["id"]] = match.get("playedAt")
 
     ordered = sorted(matches, key=lambda m: m.get("playedAt") or "9999")
     samples = []
@@ -182,35 +182,45 @@ def build_features(matches, details, rosters):
             continue
         match_id = str(match["id"])
         played_at = match.get("playedAt")
-        for game in details.get(match_id, []):
+        updates = []
+        for game in details.get(match_id) or []:
+            if not isinstance(game, dict):
+                continue
             if not has_valid_result(game):
                 continue
-            home_name = normalize_name(game.get("home"))
-            away_name = normalize_name(game.get("away"))
             home = normalize_name(match.get("home"))
             away = normalize_name(match.get("away"))
-            home_key = home_name
-            away_key = away_name
-            try:
-                home_sets, away_sets = parse_sets(game)
-            except Exception:
+            final_sets = parse_sets(game)
+            if final_sets is None:
                 continue
+            home_sets, away_sets = final_sets
             home_won = 1 if home_sets > away_sets else 0
 
-            hp = dict(roster_lookup.get((home, home_name), {}))
-            ap = dict(roster_lookup.get((away, away_name), {}))
-            if not hp.get("str"):
-                hp["str"] = competition_median
-                hp["hasStr"] = 0
-            if not ap.get("str"):
-                ap["str"] = competition_median
-                ap["hasStr"] = 0
-            hbirth = hp.get("birthYear")
-            abirth = ap.get("birthYear")
-            age_h = match["season"] - hbirth if hbirth else 30
-            age_a = match["season"] - abirth if abirth else 30
-            hstr = float(hp.get("str") or 1500)
-            astr = float(ap.get("str") or 1500)
+            home_names = parse_actor_names(game.get("home"))
+            away_names = parse_actor_names(game.get("away"))
+            if not home_names or not away_names:
+                continue
+            home_players = []
+            away_players = []
+            for name in home_names:
+                player = dict(historical_player(home, name, match))
+                home_players.append((player_identity(match, home, name), player))
+            for name in away_names:
+                player = dict(historical_player(away, name, match))
+                away_players.append((player_identity(match, away, name), player))
+
+            home_key = "+".join(sorted(key for key, _ in home_players))
+            away_key = "+".join(sorted(key for key, _ in away_players))
+            hstr = float(np.mean([float(player.get("str") or 1500.0) for _, player in home_players]))
+            astr = float(np.mean([float(player.get("str") or 1500.0) for _, player in away_players]))
+            home_births = [player.get("birthYear") for _, player in home_players if player.get("birthYear")]
+            away_births = [player.get("birthYear") for _, player in away_players if player.get("birthYear")]
+            try:
+                season = int(match.get("season"))
+            except (TypeError, ValueError):
+                season = 2026
+            age_h = season - int(np.mean(home_births)) if home_births else 30
+            age_a = season - int(np.mean(away_births)) if away_births else 30
 
             h2h_key = (home_key, away_key)
             wins, n = h2h[h2h_key]
@@ -237,15 +247,19 @@ def build_features(matches, details, rosters):
             hexpected = 1 / (1 + 10 ** ((elo[away_key] - elo[home_key])/400))
             aexpected = 1 / (1 + 10 ** ((elo[home_key] - elo[away_key])/400))
 
-            round_number = clamp(game.get("order", 3), 1, 4) if not game.get("isDoubles") else 1
+            try:
+                game_order = int(game.get("order") or 3)
+            except (TypeError, ValueError):
+                game_order = 3
+            round_number = clamp(game_order, 1, 4) if not game.get("isDoubles") else 1
             age_interaction = (age_h-age_a) * round_number
 
             recent_h = sum(1 for ts in match_load[home_key]
-                           if played_at and ts and (datetime.fromisoformat(played_at) -
-                            datetime.fromisoformat(ts)).days <= 30)
+                           if played_at and ts and (parse_datetime(played_at) -
+                            parse_datetime(ts)).days <= 30)
             recent_a = sum(1 for ts in match_load[away_key]
-                           if played_at and ts and (datetime.fromisoformat(played_at) -
-                            datetime.fromisoformat(ts)).days <= 30)
+                           if played_at and ts and (parse_datetime(played_at) -
+                            parse_datetime(ts)).days <= 30)
 
             feature = [
                 elo[home_key]-elo[away_key],
@@ -262,8 +276,7 @@ def build_features(matches, details, rosters):
             ]
 
             if game.get("isDoubles"):
-                names = sorted([normalize_name(x.strip()) for x in str(game.get("home","")).split(",")])
-                pair_key = tuple(names)
+                pair_key = home_key
                 pair_wins, pair_n = double_pair_history[pair_key]
                 pair_rate = (pair_wins+ALPHA0)/(pair_n+2*ALPHA0)
                 feature = feature + [pair_rate, pair_n]
@@ -277,23 +290,27 @@ def build_features(matches, details, rosters):
                 "x": feature
             })
 
-            # All state updates happen only after the current sample was calculated.
-            hball = sum(game.get("balls", [])[:home_sets]) if isinstance(game.get("balls"), list) else 0
-            ball_diff = sum(game.get("balls", [])) if isinstance(game.get("balls"), list) else 0
+            ball_diff = 0
+            updates.append((home_key, away_key, h2h_key, pair_key if game.get("isDoubles") else None,
+                            home_won, hexpected, aexpected, ball_diff,
+                            all(player.get("hasStr") == 0 for _, player in home_players),
+                            all(player.get("hasStr") == 0 for _, player in away_players)))
+
+        # Features for all games in one team match use only strictly earlier matches.
+        for home_key, away_key, h2h_key, pair_key, home_won, hexpected, aexpected, ball_diff, missing_h, missing_a in updates:
+            k_h = 32 if missing_h else 24
+            k_a = 32 if missing_a else 24
+            elo[home_key] += k_h*(home_won-hexpected)
+            elo[away_key] += k_a*((1-home_won)-aexpected)
             win_history[home_key].append({"win": home_won, "expected": hexpected, "ballDiff": ball_diff})
             win_history[away_key].append({"win": 1-home_won, "expected": aexpected, "ballDiff": -ball_diff})
             match_load[home_key].append(played_at)
             match_load[away_key].append(played_at)
-            k_h = 32 if hp.get("hasStr") == 0 or not hp.get("str") else 24
-            k_a = 32 if ap.get("hasStr") == 0 or not ap.get("str") else 24
-            elo[home_key] += k_h*(home_won-hexpected)
-            elo[away_key] += k_a*((1-home_won)-aexpected)
-
             wins, n = h2h[h2h_key]
-            h2h[h2h_key] = [wins+home_won, n+1]
-            if game.get("isDoubles"):
+            h2h[h2h_key] = [wins + home_won, n + 1]
+            if pair_key:
                 pair_wins, pair_n = double_pair_history[pair_key]
-                double_pair_history[pair_key] = [pair_wins+home_won, pair_n+1]
+                double_pair_history[pair_key] = [pair_wins + home_won, pair_n + 1]
 
     return samples
 
@@ -301,8 +318,8 @@ def build_features(matches, details, rosters):
 def split_by_time(samples):
     dated = [s for s in samples if s["t"]]
     dated.sort(key=lambda s: s["t"])
-    if len(dated) < 12:
-        return dated, [], dated
+    if len(dated) < 20:
+        return dated, [], []
     n = len(dated)
     train_end = int(n*0.70)
     cal_end = int(n*0.85)
@@ -311,19 +328,29 @@ def split_by_time(samples):
 
 def fit_and_calibrate(samples):
     train, calibration, test = split_by_time(samples)
-    if not train:
-        return LogisticModel(1), 1.0, {"logLoss": 0.0, "brierScore": 0.0, "ece": 0.0}
+    if not train or len({sample["y"] for sample in train}) < 2:
+        return None, 1.0, None
     x_train = np.asarray([s["x"] for s in train], dtype=float)
     y_train = np.asarray([s["y"] for s in train], dtype=float)
+    means = x_train.mean(axis=0)
+    scales = x_train.std(axis=0)
+    scales[scales == 0] = 1.0
+    x_train = (x_train - means) / scales
     model = fit_model(x_train, y_train)
-    x_cal = np.asarray([s["x"] for s in calibration], dtype=float) if calibration else x_train
-    y_cal = np.asarray([s["y"] for s in calibration], dtype=float) if calibration else y_train
-    logits_cal = model.logits(x_cal)
-    temperature = temperature_scale(logits_cal, y_cal)
-    x_test = np.asarray([s["x"] for s in test], dtype=float) if test else x_cal
-    y_test = np.asarray([s["y"] for s in test], dtype=float) if test else y_cal
-    probs = 1.0/(1.0+np.exp(-np.clip(model.logits(x_test)/temperature, -40, 40)))
-    return model, temperature, calibration_metrics(y_test, probs)
+    predictor = FittedPredictor(model, means, scales)
+
+    temperature = 1.0
+    if calibration:
+        x_cal = np.asarray([s["x"] for s in calibration], dtype=float)
+        y_cal = np.asarray([s["y"] for s in calibration], dtype=float)
+        temperature = temperature_scale(predictor.logits(x_cal), y_cal)
+    metrics = None
+    if test:
+        x_test = np.asarray([s["x"] for s in test], dtype=float)
+        y_test = np.asarray([s["y"] for s in test], dtype=float)
+        probs = 1.0/(1.0+np.exp(-np.clip(predictor.logits(x_test)/temperature, -40, 40)))
+        metrics = calibration_metrics(y_test, probs)
+    return predictor, temperature, metrics
 
 
 def monte_carlo(match_probabilities, nsim=10000, fixed_home=0, fixed_away=0,
@@ -360,6 +387,83 @@ def monte_carlo(match_probabilities, nsim=10000, fixed_home=0, fixed_away=0,
     }
 
 
+def roster_players(team, rosters, season):
+    players = list(rosters.get(team, []))
+    tagged_players = []
+    for player in players:
+        try:
+            player_season = int(player.get("season"))
+        except (TypeError, ValueError):
+            continue
+        tagged_players.append((player_season, player))
+    if tagged_players:
+        eligible = [item for item in tagged_players if item[0] <= season]
+        selected_season = max(eligible or tagged_players, key=lambda item: item[0])[0]
+        players = [player for year, player in tagged_players if year == selected_season]
+    else:
+        players = list({player.get("name"): player for player in players}.values())
+
+    def player_order(player):
+        try:
+            return int(player.get("order") or 10**9)
+        except (TypeError, ValueError):
+            return 10**9
+    players.sort(key=player_order)
+    ratings = [
+        float(player["str"]) for player in players
+        if player.get("str") and str(player["str"]).replace(".", "", 1).isdigit()
+    ]
+    median = float(np.median(ratings)) if ratings else 1500.0
+    output = []
+    for player in players:
+        rating = player.get("str")
+        try:
+            rating = float(rating) if rating else median
+        except (TypeError, ValueError):
+            rating = median
+        birth_year = player.get("birthYear")
+        try:
+            age = season - int(birth_year) if birth_year else (
+                int(player.get("age")) if player.get("age") else 30
+            )
+        except (TypeError, ValueError):
+            age = 30
+        output.append({
+            "name": normalize_name(player.get("name")),
+            "rating": rating,
+            "age": age,
+        })
+    return [player for player in output if player["name"]]
+
+
+def game_features(home_players, away_players, round_number, is_doubles):
+    home_rating = float(np.mean([player["rating"] for player in home_players]))
+    away_rating = float(np.mean([player["rating"] for player in away_players]))
+    home_age = float(np.mean([player["age"] for player in home_players]))
+    away_age = float(np.mean([player["age"] for player in away_players]))
+    age_difference = home_age - away_age
+    return [
+        home_rating - away_rating,
+        home_rating - away_rating,
+        0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        age_difference,
+        age_difference * (1 if is_doubles else round_number),
+        0.0,
+        0.5,
+        0.0,
+    ]
+
+
+def predict_game_probability(home_players, away_players, round_number, is_doubles,
+                              model, temperature):
+    features = game_features(home_players, away_players, round_number, is_doubles)
+    if model is None:
+        difference = features[0]
+        return 1.0 / (1.0 + 10 ** (-difference / 400.0))
+    logit = float(model.logits([features])[0]) / temperature
+    return sigmoid(logit)
+
+
 def build_predictions(matches, details, rosters, model, temperature):
     upcoming = {}
     pairwise = {}
@@ -367,17 +471,60 @@ def build_predictions(matches, details, rosters, model, temperature):
         if match.get("isFinished") or not match.get("home") or not match.get("away"):
             continue
         match_id = str(match["id"])
-        probabilities = []
-        for game in details.get(match_id, []):
-            probabilities.append(0.5)
-        if not probabilities:
-            probabilities = [0.5]*18
-        predicted = monte_carlo(probabilities)
+        try:
+            season = int(match.get("season") or 2026)
+        except (TypeError, ValueError):
+            season = 2026
+        home_players = roster_players(match["home"], rosters, season)
+        away_players = roster_players(match["away"], rosters, season)
+        if len(home_players) < 4 or len(away_players) < 4:
+            continue
+
+        probabilities = [
+            predict_game_probability(home_players[:2], away_players[:2], 1,
+                                     True, model, temperature),
+            predict_game_probability(home_players[2:4], away_players[2:4], 1,
+                                     True, model, temperature),
+        ]
+        for round_number in range(1, 5):
+            for player_index in range(4):
+                away_index = (player_index + round_number - 1) % 4
+                probabilities.append(predict_game_probability(
+                    [home_players[player_index]], [away_players[away_index]],
+                    round_number, False, model, temperature
+                ))
+
+        played = [
+            game for game in (details.get(match_id) or [])
+            if isinstance(game, dict) and has_valid_result(game)
+        ]
+        played_results = [parse_sets(game) for game in played]
+        fixed_home = sum(result[0] > result[1] for result in played_results if result is not None)
+        fixed_away = len(played) - fixed_home
+        probabilities = probabilities[min(len(played), len(probabilities)):]
+        predicted = monte_carlo(probabilities, fixed_home=fixed_home, fixed_away=fixed_away)
+        predicted["method"] = "trained-logistic" if model is not None else "str-rating-baseline"
+        predicted["playedGames"] = len(played)
         upcoming[match_id] = predicted
         pair_key = f"{match['home']}__vs__{match['away']}"
-        pairwise[pair_key] = {"singles": {}, "doubles": {}}
+        singles = {}
+        for home_player in home_players:
+            for away_player in away_players:
+                singles[f"{home_player['name']}__vs__{away_player['name']}"] = predict_game_probability(
+                    [home_player], [away_player], 1, False, model, temperature
+                )
+        doubles = {}
+        for home_pair in itertools.combinations(home_players, 2):
+            for away_pair in itertools.combinations(away_players, 2):
+                home_key = "+".join(player["name"] for player in home_pair)
+                away_key = "+".join(player["name"] for player in away_pair)
+                doubles[f"{home_key}__vs__{away_key}"] = predict_game_probability(
+                    home_pair, away_pair, 1, True, model, temperature
+                )
+        pairwise[pair_key] = {"singles": singles, "doubles": doubles}
     return {
         "generatedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "modelStatus": "trained" if model is not None else "insufficient-history",
         "upcomingMatches": upcoming,
         "teamPairwiseMatrices": pairwise,
     }

@@ -8,7 +8,7 @@ const YOUTH_RE = /(žák|dorost|mládež)/i;
 
 function readJson(path, fallback) {
   if (!fs.existsSync(path)) return fallback;
-  try { return JSON.parse(fs.readFileSync(path, 'utf8')); } catch { return fallback; }
+  return JSON.parse(fs.readFileSync(path, 'utf8'));
 }
 
 function safeName(value) {
@@ -25,14 +25,18 @@ function parseScore(text) {
   return match ? `${match[1]}:${match[2]}` : '';
 }
 
+function requireHtmlPageResponse(response, url) {
+  if (!response || response.status() !== 200) {
+    throw new Error(`STIS returned HTTP ${response?.status() ?? 'no response'} for ${url}`);
+  }
+}
+
 async function scrape() {
   const clubs = readJson('clubs.json', []);
   const rosters = readJson('rosters.json', {});
   const matches = readJson('matches.json', []);
   const details = readJson('details.json', {});
-  const clubByTeam = new Map();
-  clubs.forEach(club => club.teams.forEach(team => clubByTeam.set(team, club.clubName)));
-
+  const scrapedMatchIds = new Set();
   const browser = await puppeteer.launch({
     headless: 'new',
     args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu']
@@ -49,9 +53,9 @@ async function scrape() {
     for (const season of SEASONS) {
       const rosterUrl = `${BASE_URL}/soupisky/svaz-${svazId}/rocnik-${season}/`;
       try {
-        await page.goto(rosterUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
-        const rosterPage = await page.evaluate(({ svazId, season, youthReSource, playerUid }) => {
-          const uid = new Function(`return (${playerUid})`)();
+        const response = await page.goto(rosterUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        requireHtmlPageResponse(response, rosterUrl);
+        const rosterPage = await page.evaluate(({ svazId, season, youthReSource }) => {
           const youthRe = new RegExp(youthReSource, 'i');
           const out = [];
           document.querySelectorAll('a[href*="/soutez-"], a[href*="soutez"]').forEach(a => {
@@ -64,20 +68,20 @@ async function scrape() {
             const teamMatch = text.match(/(ST|SK|TJ|OS|RS)[A-Za-zÀ-ž .'-]+(?: [A-D])\b/);
             const links = [...tr.querySelectorAll('a')].map(a => a.href);
             if (links.length === 0) return;
-            out.push({ rowIndex, text, teamLinks: links });
+            const cells = [...tr.querySelectorAll('td')].map(td => td.innerText.replace(/\s+/g, ' ').trim());
+            out.push({ rowIndex, text, cells, teamName: teamMatch?.[0] || '', teamLinks: links });
           });
           return { svazId, season, out };
-        }, { svazId, season, youthReSource: YOUTH_RE.source, playerUid: playerUid.toString() });
+        }, { svazId, season, youthReSource: YOUTH_RE.source });
 
         // Link-driven STIS pages vary in markup. Preserve this deterministic fallback
         // so arbitrary table markup can still yield team and player text.
         for (const row of rosterPage.out) {
           if (!row.teamLinks || !row.text) continue;
-          const teamMatch = row.text.match(/([^\d]{3,}\b [A-D])(?=\s|$)/);
-          if (!teamMatch) continue;
-          const teamName = teamMatch[1].replace(/\s+/g, ' ').trim();
+          const teamName = safeName(row.teamName || row.cells.find(cell => /^[^\d]{3,}\b[A-D]$/.test(cell)) || '');
+          if (!teamName) continue;
           if (!rosters[teamName]) rosters[teamName] = [];
-          const parts = row.text.split(/\s{2,}|\t/).map(safeName).filter(Boolean);
+          const parts = (row.cells || []).map(safeName).filter(Boolean);
           if (parts.length < 2) continue;
           const name = parts[1] || parts[0];
           const birthMatch = row.text.match(/\b(19\d{2}|20\d{2})\b/);
@@ -86,6 +90,8 @@ async function scrape() {
           rosters[teamName].push({
             playerUid: uidFromNode(name, teamName, season),
             name,
+            svazId,
+            season,
             birthYear: birthMatch ? Number(birthMatch[1]) : null,
             age: birthMatch ? season - Number(birthMatch[1]) : null,
             str,
@@ -94,12 +100,14 @@ async function scrape() {
           });
         }
       } catch (error) {
-        console.error(`Roster unavailable: ${svazId}/${season}: ${error.message}`);
+        await browser.close();
+        throw new Error(`Roster scrape failed for ${svazId}/${season}: ${error.message}`, { cause: error });
       }
 
       const scheduleUrl = `${BASE_URL}/los-vse/svaz-${svazId}/rocnik-${season}/`;
       try {
-        await page.goto(scheduleUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        const response = await page.goto(scheduleUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        requireHtmlPageResponse(response, scheduleUrl);
         const scheduleRows = await page.evaluate(() => [...document.querySelectorAll('tr')].map(tr => ({
           text: tr.innerText.replace(/\s+/g, ' ').trim(),
           href: tr.querySelector('a[href*="/utkani-"]')?.href || '',
@@ -110,6 +118,7 @@ async function scrape() {
           const idMatch = row.href.match(/utkani-(\d+)/);
           if (!idMatch) continue;
           const matchId = idMatch[1];
+          scrapedMatchIds.add(matchId);
           const isWalkover = /(?:\bWO\b|kontum)/i.test(row.text);
           const dateMatch = row.text.match(/(\d{1,2}[.\-/]\d{1,2}[.\-/]\d{4})\s*(\d{1,2}:\d{2})?/);
           const teams = [...row.text.matchAll(/([A-ZÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ][A-Za-zÁ-ž0-9 .'-]+(?: [A-D]))/g)]
@@ -137,7 +146,8 @@ async function scrape() {
           if (match.isFinished && details[matchId]) continue;
           if (match.isWalkover) continue;
 
-          await page.goto(row.href, { waitUntil: 'domcontentloaded', timeout: 45000 });
+          const detailResponse = await page.goto(row.href, { waitUntil: 'domcontentloaded', timeout: 45000 });
+          requireHtmlPageResponse(detailResponse, row.href);
           const extracted = await page.evaluate(() => [...document.querySelectorAll('tr')].map((tr, index) => {
             const text = tr.innerText.replace(/\s+/g, ' ').trim();
             const setMatch = text.match(/(\d+)\s*:\s*(\d+)/);
@@ -157,12 +167,16 @@ async function scrape() {
           }));
         }
       } catch (error) {
-        console.error(`Schedule unavailable: ${svazId}/${season}: ${error.message}`);
+        await browser.close();
+        throw new Error(`Schedule scrape failed for ${svazId}/${season}: ${error.message}`, { cause: error });
       }
     }
   }
 
   await browser.close();
+  if (!scrapedMatchIds.size) {
+    throw new Error('STIS pages contained no match links; keeping existing JSON files unchanged.');
+  }
   // Build the team-to-club hierarchy incrementally from the schedule roster.
   // This remains deterministic and deduplicates team names across the 5 swazs.
   const clubsByKey = new Map();
@@ -213,5 +227,6 @@ module.exports = {
   YOUTH_RE,
   normalizeDate,
   parseScore,
+  requireHtmlPageResponse,
   scrape
 };

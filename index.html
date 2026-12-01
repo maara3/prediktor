@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101c2d">
+  <title>STIS Prediktor | Zlínský kraj</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="./" aria-label="STIS Prediktor, úvodní stránka">
+      <span class="brand-mark">ST</span>
+      <span>STIS <strong>Prediktor</strong></span>
+    </a>
+    <div class="topbar-right">
+      <span id="updated-at" class="updated">Načítám data…</span>
+      <button id="refresh" class="button button-quiet" type="button">Obnovit</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div>
+        <p class="eyebrow">STOLNÍ TENIS · ZLÍNSKÝ KRAJ</p>
+        <h1>Výsledky a predikce</h1>
+        <p class="hero-copy">Přehled utkání a soupisek krajských i okresních soutěží.</p>
+      </div>
+      <a class="source-link" href="https://stis.ping-pong.cz/" target="_blank" rel="noreferrer">Zdroj dat: STIS ↗</a>
+    </section>
+
+    <div id="notice" class="notice" role="status" hidden></div>
+
+    <section class="stats" aria-label="Přehled dat">
+      <article class="stat-card"><span>Utkání celkem</span><strong id="stat-matches">—</strong></article>
+      <article class="stat-card"><span>Odehraná</span><strong id="stat-finished">—</strong></article>
+      <article class="stat-card"><span>Čekají na nás</span><strong id="stat-upcoming">—</strong></article>
+      <article class="stat-card"><span>Hráči v soupiskách</span><strong id="stat-players">—</strong></article>
+    </section>
+
+    <section class="content-card">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">SOUTĚŽE A UTKÁNÍ</p>
+          <h2>Program</h2>
+        </div>
+        <label class="search">
+          <span class="sr-only">Hledat družstvo nebo soutěž</span>
+          <input id="search" type="search" placeholder="Hledat družstvo…" autocomplete="off">
+        </label>
+      </div>
+      <div class="filters" role="group" aria-label="Filtrovat utkání">
+        <button class="filter active" data-filter="all" type="button">Všechna</button>
+        <button class="filter" data-filter="upcoming" type="button">Nadcházející</button>
+        <button class="filter" data-filter="finished" type="button">Odehraná</button>
+        <button class="filter" data-filter="live" type="button">Právě se hraje</button>
+      </div>
+      <div id="matches" class="match-list" aria-live="polite">
+        <p class="loading">Načítám utkání…</p>
+      </div>
+    </section>
+
+    <section class="content-card roster-card">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">HRÁČI</p>
+          <h2>Soupisky</h2>
+        </div>
+        <span id="roster-count" class="muted"></span>
+      </div>
+      <div id="rosters" class="roster-list">
+        <p class="loading">Načítám soupisky…</p>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span>STIS Prediktor · Zlínský kraj</span>
+    <span>Predikce jsou orientační a závisí na dostupnosti a kvalitě dat.</span>
+  </footer>
+</body>
+</html>

@@ -5,7 +5,8 @@ const {
   SEASONS,
   YOUTH_RE,
   normalizeDate,
-  parseScore
+  parseScore,
+  requireHtmlPageResponse
 } = require('../scraper.js');
 
 test('covers all five Zlin associations and seasons', () => {
@@ -21,4 +22,22 @@ test('normalizes schedule dates and scores', () => {
 test('filters youth competition names', () => {
   assert.equal(YOUTH_RE.test('Okresni liga dorost'), true);
   assert.equal(YOUTH_RE.test('Krajsky prebor'), false);
+});
+
+test('rejects non-success STIS responses without treating them as empty data', () => {
+  assert.throws(
+    () => requireHtmlPageResponse({ status: () => 203 }, 'https://stis.example/data'),
+    /HTTP 203/
+  );
+  assert.throws(
+    () => requireHtmlPageResponse({ status: () => 202 }, 'https://stis.example/data'),
+    /HTTP 202/
+  );
+  assert.doesNotThrow(
+    () => requireHtmlPageResponse({ status: () => 200 }, 'https://stis.example/data')
+  );
+  assert.throws(
+    () => requireHtmlPageResponse(null, 'https://stis.example/data'),
+    /no response/
+  );
 });

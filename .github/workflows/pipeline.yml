@@ -18,8 +18,6 @@ jobs:
   update:
     runs-on: ubuntu-latest
     timeout-minutes: 55
-    outputs:
-      deployed: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -41,14 +39,26 @@ jobs:
           git add clubs.json rosters.json matches.json details.json predictions.json
           git diff --cached --quiet || git commit -m "chore: update STIS data and predictions"
           git push
-      - run: touch .nojekyll
+
+  publish:
+    needs: update
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+      - run: |
+          mkdir -p site
+          cp index.html styles.css app.js clubs.json rosters.json matches.json details.json predictions.json site/
+          touch site/.nojekyll
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: "."
+          path: "site"
 
   deploy:
-    needs: update
+    needs: publish
     runs-on: ubuntu-latest
     environment:
       name: github-pages
