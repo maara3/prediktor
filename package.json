@@ -1,0 +1,13 @@
+{
+  "name": "stis-prediktor-zlinsky",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "scrape": "node scraper.js",
+    "test": "node --test tests/*.test.js",
+    "simulate": "python3 train_and_predict.py --simulate"
+  },
+  "dependencies": {
+    "puppeteer": "^24.16.0"
+  }
+}

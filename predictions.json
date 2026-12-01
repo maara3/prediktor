@@ -1,0 +1,11 @@
+{
+  "generatedAt": "2026-12-01T16:28:48.092970Z",
+  "upcomingMatches": {},
+  "teamPairwiseMatrices": {},
+  "modelMetrics": {
+    "logLoss": 0.0,
+    "brierScore": 0.0,
+    "ece": 0.0
+  },
+  "temperature": 1.0
+}
